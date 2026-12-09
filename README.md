@@ -1,25 +1,30 @@
-# DeepSeek-V4.1-Flash-1017 — FITQ 1.0 `PP=4` Recipe (PCIe Gen2 ×4)
+# DeepSeek-V4.1-Flash-1017 — FITQ 1.0 Recipe & 8-Row `kT3` Kernel (4× 64 GiB CMP 170HX)
 
 <p align="center">
   <img src="assets/dsv41_fitq_pp4_card.png" alt="DeepSeek-V4.1-Flash-1017 FITQ 1.0 PP=4 Benchmark & Architecture Card" width="100%"/>
 </p>
 
-A production **Pipeline-Parallel (`PP=4`, `TP=1`)** serving recipe, runtime patch set, and custom `kT3` MoE CUDA kernel for running **[DeepSeek-V4.1-Flash-1017-FITQ-3.05bpw](https://huggingface.co/mountains11/DeepSeek-V4.1-Flash-1017-FITQ-3.05bpw)** on **4× stock 64 GiB NVIDIA CMP 170HX** GPUs over **PCIe Gen2 ×4** links — with native vision, tool calling, reasoning, and DSpark (`k=7`) speculative decoding.
+A production serving recipe, runtime patch set, and custom 8-row `kT3` MoE CUDA kernel for running **[DeepSeek-V4.1-Flash-1017-FITQ-3.05bpw](https://huggingface.co/mountains11/DeepSeek-V4.1-Flash-1017-FITQ-3.05bpw)** on **4× 64 GiB NVIDIA CMP 170HX** GPUs — supporting **both** stock **PCIe Gen2 ×4 (`PP=4`)** and capacitor-modded **PCIe ×16 / high-bandwidth (`TP=4`)** setups, with native vision, tool calling, reasoning, and DSpark (`k=7`) speculative decoding.
+
+> **Test scope:** All measured numbers below were benchmarked on **stock PCIe Gen2 ×4** cards using **`PP=4` (`9,11,11,9`)** (the fastest topology when PCIe bandwidth is limited to Gen2 ×4). The **`kT3` MoE CUDA kernel** and **Hybrid BF16 dense trunk** apply equally to **`TP=4`** on PCIe ×16-modded 170HXs or NVLink A100s — estimated `TP=4` numbers for high-bandwidth rigs are included below.
 
 ---
 
-## Why `PP=4` Over PCIe Gen2 ×4?
+## Topology Comparison: `PP=4` (Measured on Gen2 ×4) vs. `TP=4` (Estimated on ×16 Mod)
 
-Stock CMP 170HX cards are limited to **PCIe Gen2 ×4** (`~1–1.5 GB/s` effective). Tensor Parallelism (`TP=4`) requires two all-reduces per transformer layer (80+ collective syncs per token), stalling on narrow PCIe links.
+Stock CMP 170HX cards are limited to **PCIe Gen2 ×4** (`~1–1.5 GB/s` effective), where `TP=4`'s 80+ per-token all-reduces become bus-bound. On Gen2 ×4, **`PP=4` (`9,11,11,9`)** eliminates TP all-reduces and compresses the 3 inter-stage hops to **INT8 (`g=128`)** (`1.62×` fewer PCIe bytes, `43.5 dB` SQNR).
 
-**Pipeline Parallelism (`PP=4`, `9,11,11,9`)** eliminates every TP all-reduce and sends only **3 tiny point-to-point activation hops per step**, compressed to **INT8 (`g=128`)** via persistent ring buffers (`1.62×` fewer PCIe bytes, `43.5 dB` SQNR):
+On **PCIe ×16-modded CMP 170HXs** (or A100 NVLink), `TP=4` removes the PCIe all-reduce bottleneck while still benefiting from our **8-row `kT3` MoE CUDA kernel (`2.21×–3.07×` faster small-M decode)** and **Hybrid BF16 dense trunk**:
 
-| Topology (4× CMP 170HX, PCIe Gen2 ×4) | Single-User Decode | 4K Uncached Prefill | 16K Uncached Prefill | 32K Uncached Prefill |
-| --- | ---: | ---: | ---: | ---: |
-| Stock `PP=4` | `53.7 tok/s` | `2,050 tok/s` | `2,421 tok/s` | — |
-| Tuned `TP=2 × PP=2` | `63.7 tok/s` | `1,141 tok/s` | `1,445 tok/s` | — |
-| Tuned `TP=4` | `72.9 tok/s` | `982 tok/s` | `917 tok/s` | — |
-| **Optimized `PP=4` (this recipe)** | **`85–127+ tok/s`** *(often 100+ live, up to 135)* | **`2,698 tok/s`** | **`3,911 tok/s`** | **`3,928 tok/s`** |
+| Topology (4× 64 GiB CMP 170HX) | Single-User Decode | 32K Uncached Prefill | 8-User Burst | Status |
+| --- | ---: | ---: | ---: | --- |
+| Stock `PP=4` (PCIe Gen2 ×4) | `53.7 tok/s` | — *(16K: `2,421`)* | — | Measured |
+| Tuned `TP=2 × PP=2` (PCIe Gen2 ×4) | `63.7 tok/s` | — *(16K: `1,445`)* | — | Measured |
+| Tuned `TP=4` (PCIe Gen2 ×4) | `72.9 tok/s` | — *(16K: `917`)* | — | Measured |
+| **Optimized `PP=4` (PCIe Gen2 ×4, this recipe)** | **`85–127+ tok/s`** *(often 100+ live, up to 135)* | **`3,928 tok/s`** | **`319–340 tok/s`** | **Measured** |
+| **Optimized `TP=4` (PCIe ×16 cap-mod + P2P)** | **`~180–300+ tok/s`** *(prose → code/structured)* | **`~4,200–5,000+ tok/s`** | **`~700–900+ tok/s`** | **Estimated\*** |
+
+*\*Estimated `TP=4` range is projected from our measured `PP=4` Gen2 ×4 numbers + `Morrowmake/dsv41-flash-cmp170hx-recipe` ×16 `TP=4` baselines (`170–297 tok/s` decode, `868 tok/s` 8-user, `3,824 tok/s` 32K prefill) combined with FITQ's INT8 (`A8`) TensorCore prefill advantage and our `2.21×–3.07×` faster 8-row `kT3` MoE kernel. Community ×16 `TP=4` benchmark reports are welcome!*
 
 ---
 
@@ -128,6 +133,12 @@ Then pass `FITQ_EXT_SO=/path/to/out/_fitq_C.abi3.so` to `./run.sh`.
    ```bash
    curl -sf http://127.0.0.1:8000/health && echo "READY"
    ```
+
+### Running `TP=4` on PCIe ×16-Modded CMP 170HX (or NVLink)
+If your cards have the **×16 capacitor mod** (or NVLink), you can use the exact same `model.fitq` checkpoint, `_fitq_C.abi3.so` 8-row `kT3` kernel, and `VLLM_FITQ_HYBRID_BF16=1` dense-trunk optimization in **`TP=4`**:
+- Change `--pipeline-parallel-size 4 --tensor-parallel-size 1` to `--pipeline-parallel-size 1 --tensor-parallel-size 4`.
+- Remove the `VLLM_PP_*` environment variables and `pp_hop_fast.py` / `dsv41_*_pp4.py` mounts.
+- Keep `FITQ_EXT_SO` (`_fitq_C.abi3.so`), `fitq_quant_packed.py` (`VLLM_FITQ_HYBRID_BF16=1`), and `VLLM_DEEPSEEK_V41_MHC_SIDE_STREAM=1` (safe under `TP=4`).
 
 ---
 
