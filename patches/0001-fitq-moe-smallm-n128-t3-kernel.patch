@@ -1,0 +1,301 @@
+--- a/csrc/fitq/moe_fused.cu
++++ b/csrc/fitq/moe_fused.cu
+@@ -1638,6 +1638,198 @@
+   }
+ }
+ 
++// Fused N=128 small-M (row_count <= 8) kT3 kernel:
++// 8 warps x 16 N-cols = 128 output cols/CTA, 256 threads, 4 CTAs/SM.
++// Register-resident 24-word kT3 tile loads via __ldcg + warp-shuffle window
++// extraction, zero weight SMEM, zero stage_i32 HBM round-trip, fused BF16 epilogue.
++// Uses all 8 MMA row groups (group = 0..7) natively with zero extra MMA instructions.
++__global__ void __launch_bounds__(256, 4) moe_smallm_n128_t3_kernel(
++    const int8_t* __restrict__ a_i8,
++    const float* __restrict__ amax,
++    const int32_t* __restrict__ sum_a,
++    const int32_t* __restrict__ route_table,
++    const int32_t* __restrict__ sorted_assign_ids,
++    const int4* __restrict__ tile_table,
++    const int64_t* __restrict__ expert_ptrs,
++    const int64_t* __restrict__ expert_meta,
++    const float* __restrict__ expert_units,
++    int stage_id,
++    int64_t K_dim,
++    int64_t N_dim,
++    int64_t topk,
++    bool gather_by_topk,
++    __nv_bfloat16* __restrict__ out) {
++  constexpr int kW = MoeCodeConst<kT3>::kW;  // 24
++  constexpr int kC256 = MoeCodeConst<kT3>::kC256;
++  __shared__ int64_t s_row_idx[8];
++  __shared__ float s_am[8];
++  __shared__ int32_t s_sa[8];
++  __shared__ __align__(16) float s_out[8 * kMoeOutStride];
++
++  const int tid = threadIdx.x;
++  const int warp = tid >> 5;
++  const int lane = tid & 31;
++  const int group = lane >> 2;
++  const int phase = lane & 3;
++  const int col4 = phase * 4;
++
++  const int total_tiles = route_table[1];
++  const int64_t n0 = static_cast<int64_t>(blockIdx.x) * kMoeBN;
++  if (n0 >= N_dim || total_tiles <= 0) return;
++
++  const int tiles_k = static_cast<int>(K_dim / 16);
++  const int tiles_n = static_cast<int>(N_dim / 16);
++  const int n_tile = static_cast<int>(n0 / 16) + warp;
++  const bool valid_n_warp = (n_tile < tiles_n);
++
++  // Precompute loop-invariant kT3 (kRate=12, L=32, W=24, Bc=768) shuffle indices
++  const uint32_t syav_val = syav_k(phase);
++  int s0_top = (lane + 1) * 12 - 32;
++  if (s0_top < 0) s0_top += 768;
++  const int wi0 = s0_top >> 5;
++  const int wn0 = (wi0 + 1 == kW) ? 0 : (wi0 + 1);
++  const uint32_t bo0 = static_cast<uint32_t>(s0_top & 31);
++
++  const int s0_bot = (32 + lane + 1) * 12 - 32;
++  const int wi1 = s0_bot >> 5;
++  const int wn1 = (wi1 + 1 == kW) ? 0 : (wi1 + 1);
++  const uint32_t bo1 = static_cast<uint32_t>(s0_bot & 31);
++
++  for (int tile_idx = blockIdx.y; tile_idx < total_tiles; tile_idx += gridDim.y) {
++    const int4 tile = tile_table[tile_idx];
++    const int local_e = tile.x;
++    const int row_start = tile.y;
++    const int row_count = tile.z;
++
++    if (tid < row_count) {
++      const int pos = row_start + tid;
++      const int64_t r_idx = gather_by_topk ? (sorted_assign_ids[pos] / topk) : pos;
++      s_row_idx[tid] = r_idx;
++      s_am[tid] = amax[r_idx];
++      s_sa[tid] = sum_a[r_idx];
++    }
++    __syncthreads();
++
++    int32_t acc[2][4] = {};
++
++    if (valid_n_warp) {
++      const uint32_t* weights = reinterpret_cast<const uint32_t*>(
++          expert_ptrs[(static_cast<int64_t>(local_e) * 2 + stage_id) * 4]);
++      const uint32_t* w_warp =
++          weights + static_cast<int64_t>(n_tile) * static_cast<int64_t>(tiles_k) * kW + lane;
++      const bool valid_w_lane = (lane < kW);
++      const bool has_row = (group < row_count);
++      const int8_t* a_row_base = has_row ? (a_i8 + s_row_idx[group] * K_dim) : nullptr;
++
++      auto load_wt = [&](int kt) -> uint32_t {
++        return valid_w_lane ? __ldcg(w_warp + static_cast<int64_t>(kt) * kW) : 0u;
++      };
++
++      auto decode_t3 = [&](uint32_t wt, uint32_t& b_top, uint32_t& b_bot) {
++        const uint32_t hi0 = __shfl_sync(0xffffffffu, wt, wi0);
++        const uint32_t lo0 = __shfl_sync(0xffffffffu, wt, wn0);
++        const uint32_t hi1 = __shfl_sync(0xffffffffu, wt, wi1);
++        const uint32_t lo1 = __shfl_sync(0xffffffffu, wt, wn1);
++        const uint32_t x0 = __funnelshift_l(lo0, hi0, bo0);
++        const uint32_t x1 = __funnelshift_l(lo1, hi1, bo1);
++        const uint32_t r0 = x0 * syav_val;
++        const uint32_t r1 = x1 * syav_val;
++        b_top = (r0 & 0x87878787u) * 0x11u + r0;
++        b_bot = (r1 & 0x87878787u) * 0x11u + r1;
++      };
++
++      auto step2 = [&](int k_t0, uint32_t wt0, uint32_t wt1, bool has_second) {
++        const int64_t k0 = static_cast<int64_t>(k_t0) * 16;
++        uint32_t a_frag[4] = {};
++        if (has_row) {
++          a_frag[0] = __ldg(reinterpret_cast<const uint32_t*>(a_row_base + k0 + col4));
++          if (has_second) {
++            a_frag[2] = __ldg(reinterpret_cast<const uint32_t*>(a_row_base + k0 + 16 + col4));
++          }
++        }
++        uint32_t b0_top, b0_bot, b1_top = 0u, b1_bot = 0u;
++        decode_t3(wt0, b0_top, b0_bot);
++        if (has_second) {
++          decode_t3(wt1, b1_top, b1_bot);
++        }
++        mma_m16n8k32_m(acc[0], a_frag, b0_top, b1_top);
++        mma_m16n8k32_m(acc[1], a_frag, b0_bot, b1_bot);
++      };
++
++      int st = 0;
++      if (tiles_k >= 8) {
++        uint32_t c0 = load_wt(0), c1 = load_wt(1), c2 = load_wt(2), c3 = load_wt(3);
++        uint32_t n0_w = load_wt(4), n1_w = load_wt(5), n2_w = load_wt(6), n3_w = load_wt(7);
++        for (; st + 12 <= tiles_k; st += 4) {
++          const uint32_t p0 = load_wt(st + 8);
++          const uint32_t p1 = load_wt(st + 9);
++          const uint32_t p2 = load_wt(st + 10);
++          const uint32_t p3 = load_wt(st + 11);
++          step2(st, c0, c1, true);
++          step2(st + 2, c2, c3, true);
++          c0 = n0_w; c1 = n1_w; c2 = n2_w; c3 = n3_w;
++          n0_w = p0; n1_w = p1; n2_w = p2; n3_w = p3;
++        }
++        step2(st, c0, c1, true);
++        step2(st + 2, c2, c3, true);
++        st += 4;
++        step2(st, n0_w, n1_w, true);
++        step2(st + 2, n2_w, n3_w, true);
++        st += 4;
++      }
++      for (; st < tiles_k; st += 2) {
++        const uint32_t wt0 = load_wt(st);
++        const bool has_second = (st + 1) < tiles_k;
++        const uint32_t wt1 = has_second ? load_wt(st + 1) : 0u;
++        step2(st, wt0, wt1, has_second);
++      }
++    }
++
++    const int64_t* ptrs = expert_ptrs + (static_cast<int64_t>(local_e) * 2 + stage_id) * 4;
++    const int64_t* meta = expert_meta + (static_cast<int64_t>(local_e) * 2 + stage_id) * 6;
++    const __half* s_row = reinterpret_cast<const __half*>(ptrs[1]);
++    const uint32_t* out_signs = reinterpret_cast<const uint32_t*>(ptrs[3]);
++    const int rot_out = static_cast<int>(meta[4]);
++    const float unit = expert_units[static_cast<int64_t>(local_e) * 2 + stage_id];
++
++    if (valid_n_warp && group < row_count) {
++      const int col_pair = phase * 2;
++      const int lc0 = warp * 16 + col_pair;
++      const int lc1 = lc0 + 1;
++      const int lc2 = lc0 + 8;
++      const int lc3 = lc2 + 1;
++      const int64_t gc0 = n0 + lc0;
++      const int64_t gc1 = n0 + lc1;
++      const int64_t gc2 = n0 + lc2;
++      const int64_t gc3 = n0 + lc3;
++      const float am = s_am[group];
++      const int32_t sa = s_sa[group];
++      if (gc0 < N_dim) {
++        s_out[group * kMoeOutStride + lc0] = fitq_a8_epilogue_val(
++            acc[0][0], sa, kC256, am, unit, __half2float(s_row[gc0]), kT3);
++      }
++      if (gc1 < N_dim) {
++        s_out[group * kMoeOutStride + lc1] = fitq_a8_epilogue_val(
++            acc[0][1], sa, kC256, am, unit, __half2float(s_row[gc1]), kT3);
++      }
++      if (gc2 < N_dim) {
++        s_out[group * kMoeOutStride + lc2] = fitq_a8_epilogue_val(
++            acc[1][0], sa, kC256, am, unit, __half2float(s_row[gc2]), kT3);
++      }
++      if (gc3 < N_dim) {
++        s_out[group * kMoeOutStride + lc3] = fitq_a8_epilogue_val(
++            acc[1][1], sa, kC256, am, unit, __half2float(s_row[gc3]), kT3);
++      }
++    }
++    __syncthreads();
++
++    epilogue_rot_out_and_store<__nv_bfloat16, kMoeOutStride>(
++        s_out, row_count, static_cast<int>(n0), static_cast<int>(N_dim),
++        rot_out, out_signs, out, row_start, tid, 8);
++    __syncthreads();
++  }
++}
++
+ // Compile-time code_id specialized grouped MoE GEMM kernel (zero switch/spill overhead).
+ template <int kBM, int kCodeId>
+ __global__ void __launch_bounds__((kBM >= 64) ? 256 : 128, (kBM == 128) ? 1 : 2)
+@@ -2157,14 +2349,22 @@
+   const int32_t* assign_to_sorted = route_table + MoeRouteLayout::assign_to_sorted_offset(A);
+   const int4* tile_table = reinterpret_cast<const int4*>(route_table + MoeRouteLayout::tiles_offset(A));
+ 
+-  // Use warp-independent N16 MMA kernel (block_rows = 4) when tokens per local expert <= 1
+-  // (up to A <= 128), avoiding 16-row MMA padding and keeping 100% occupancy on small batches.
+-  // Use kBM=128 (1x8 warps, 256 threads, s8) only above 80 rows/expert so M=1792..2304
+-  // stay on the faster kBM=64 path without hitting the kBM=128 occupancy cliff.
+-  const bool use_smallm_mma = (A <= std::min<int64_t>(local_E, 128));
+-  const int block_rows = use_smallm_mma
+-                             ? 4
+-                             : ((A <= 20 * local_E) ? 16 : ((A <= 48 * local_E) ? 32 : ((A <= 80 * local_E) ? 64 : 128)));
++  const int64_t est_tiles = std::min<int64_t>(A, local_E);
++  const int gu_splits = (((2 * I + 15) / 16) * est_tiles < 592) ? 2 : 1;
++  const int dn_splits = (((D + 15) / 16) * est_tiles < 592) ? 2 : 1;
++  const bool single_row = (M == 1);
++  const int gu_cid = static_cast<int>(gu_code_id);
++  const int dn_cid = static_cast<int>(dn_code_id);
++
++  // Use register-resident 8-row N=128 kT3 kernel up to A <= 384 (M <= 64 at topk=6),
++  // utilizing all 8 native mma_m16n8k32 row groups without 16-row SMEM staging overhead.
++  const bool use_t3_smallm = (gu_cid == kT3 && dn_cid == kT3 && gu_splits == 1 && dn_splits == 1 && A <= 384);
++  const bool use_smallm_mma = (!use_t3_smallm) && (A <= std::min<int64_t>(local_E, 128));
++  const int block_rows = use_t3_smallm
++                             ? 8
++                             : (use_smallm_mma
++                                    ? 4
++                                    : ((A <= 20 * local_E) ? 16 : ((A <= 48 * local_E) ? 32 : ((A <= 80 * local_E) ? 64 : 128))));
+ 
+   const size_t route_smem = static_cast<size_t>(3 * local_E + 1) * sizeof(int);
+   if (route_smem > 48 * 1024 - 256) {
+@@ -2187,7 +2387,7 @@
+   const float* amax1_ptr = reinterpret_cast<const float*>(ptr_amax1);
+   const int32_t* sum1_ptr = reinterpret_cast<const int32_t*>(ptr_sum1);
+ 
+-  const int64_t max_tiles = (block_rows == 4) ? A : std::min<int64_t>(A, local_E + A / block_rows);
++  const int64_t max_tiles = (block_rows <= 8) ? A : std::min<int64_t>(A, local_E + A / block_rows);
+   const unsigned int tile_grid_y = static_cast<unsigned int>(std::min<int64_t>(max_tiles, 4096));
+   const dim3 gu_grid(static_cast<unsigned int>((2 * I + kMoeBN - 1) / kMoeBN), tile_grid_y);
+   const dim3 dn_grid(static_cast<unsigned int>((D + kMoeBN - 1) / kMoeBN), tile_grid_y);
+@@ -2205,20 +2405,25 @@
+       std::max<size_t>(kMoeStages * (128 * kMoeAStride + kMoeBN * kMoeAStride),
+                        32 * kMoeOutStride * sizeof(float));
+ 
+-  const int64_t est_tiles = std::min<int64_t>(A, local_E);
+-  const int gu_splits = (((2 * I + 15) / 16) * est_tiles < 592) ? 2 : 1;
+-  const int dn_splits = (((D + 15) / 16) * est_tiles < 592) ? 2 : 1;
+-  const bool single_row = (M == 1);
+-  const int gu_cid = static_cast<int>(gu_code_id);
+-  const int dn_cid = static_cast<int>(dn_code_id);
+-
+-  if (block_rows == 4) {
++  if (block_rows == 8) {
++    moe_smallm_n128_t3_kernel<<<gu_grid, 256, 0, stream>>>(
++        a1_ptr, amax1_ptr, sum1_ptr, route_table, sorted_assign_ids, tile_table,
++        expert_ptrs.data_ptr<int64_t>(), expert_meta.data_ptr<int64_t>(),
++        expert_units.data_ptr<float>(), 0, D, 2 * I, topk, true, interm_gu);
++    C10_CUDA_KERNEL_LAUNCH_CHECK();
++  } else if (block_rows == 4) {
+     if (gu_cid == kT4 && gu_splits == 1 && A >= 8) {
+       moe_smallm_n128_u4_kernel<<<gu_grid, 256, 0, stream>>>(
+           a1_ptr, amax1_ptr, sum1_ptr, route_table, sorted_assign_ids, tile_table,
+           expert_ptrs.data_ptr<int64_t>(), expert_meta.data_ptr<int64_t>(),
+           expert_units.data_ptr<float>(), 0, D, 2 * I, topk, true, interm_gu);
+       C10_CUDA_KERNEL_LAUNCH_CHECK();
++    } else if (gu_cid == kT3 && gu_splits == 1) {
++      moe_smallm_n128_t3_kernel<<<gu_grid, 256, 0, stream>>>(
++          a1_ptr, amax1_ptr, sum1_ptr, route_table, sorted_assign_ids, tile_table,
++          expert_ptrs.data_ptr<int64_t>(), expert_meta.data_ptr<int64_t>(),
++          expert_units.data_ptr<float>(), 0, D, 2 * I, topk, true, interm_gu);
++      C10_CUDA_KERNEL_LAUNCH_CHECK();
+     } else {
+       const dim3 mma_gu_grid(
+           static_cast<unsigned int>((2 * I + 15) / 16),
+@@ -2297,12 +2502,24 @@
+       expert_meta.data_ptr<int64_t>(), I, limit, a2_i8, amax2, sum_a2);
+   C10_CUDA_KERNEL_LAUNCH_CHECK();
+ 
+-  if (block_rows == 4) {
++  if (block_rows == 8) {
++    moe_smallm_n128_t3_kernel<<<dn_grid, 256, 0, stream>>>(
++        a2_i8, amax2, sum_a2, route_table, sorted_assign_ids, tile_table,
++        expert_ptrs.data_ptr<int64_t>(), expert_meta.data_ptr<int64_t>(),
++        expert_units.data_ptr<float>(), 1, I, D, topk, false, down_out);
++    C10_CUDA_KERNEL_LAUNCH_CHECK();
++  } else if (block_rows == 4) {
+     if (dn_cid == kT4 && dn_splits == 1 && A >= 8) {
+       moe_smallm_n128_u4_kernel<<<dn_grid, 256, 0, stream>>>(
+           a2_i8, amax2, sum_a2, route_table, sorted_assign_ids, tile_table,
+           expert_ptrs.data_ptr<int64_t>(), expert_meta.data_ptr<int64_t>(),
+           expert_units.data_ptr<float>(), 1, I, D, topk, false, down_out);
++      C10_CUDA_KERNEL_LAUNCH_CHECK();
++    } else if (dn_cid == kT3 && dn_splits == 1) {
++      moe_smallm_n128_t3_kernel<<<dn_grid, 256, 0, stream>>>(
++          a2_i8, amax2, sum_a2, route_table, sorted_assign_ids, tile_table,
++          expert_ptrs.data_ptr<int64_t>(), expert_meta.data_ptr<int64_t>(),
++          expert_units.data_ptr<float>(), 1, I, D, topk, false, down_out);
+       C10_CUDA_KERNEL_LAUNCH_CHECK();
+     } else {
+       const dim3 mma_dn_grid(
